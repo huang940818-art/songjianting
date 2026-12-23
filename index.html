@@ -86,11 +86,21 @@ controls.minDistance = 4;
 controls.maxDistance = 110;
 controls.maxPolarAngle = Math.PI * 0.49;
 controls.autoRotateSpeed = 0.6;
-const TARGET = new THREE.Vector3(0, 1.1, 0.4);
-const HOME_DIR = new THREE.Vector3(0.3, 0.56, 1).normalize();
-function homeDist() { const a = innerWidth / innerHeight; return a >= 1 ? 31 : 31 / Math.max(a, 0.42) * 0.85; }
+const TARGET = new THREE.Vector3(0, 0.75, 0.4);
+const HOME_DIR = new THREE.Vector3(0.52, 0.38, 1).normalize();
+function homeDist() { const a = innerWidth / innerHeight; return a >= 1.25 ? 28.5 : a >= 1 ? 31 : 31 / Math.max(a, 0.42) * 0.85; }
 function resetView() { controls.target.copy(TARGET); camera.position.copy(TARGET).addScaledVector(HOME_DIR, homeDist()); controls.update(); }
 resetView();
+// 開場：從遠一點、偏一點的地方慢慢推進來；手一碰就停在當下，交給使用者
+let introT = matchMedia('(prefers-reduced-motion: reduce)').matches ? 1 : 0;
+const stopIntro = () => { introT = 1; };
+for (const ev of ['pointerdown', 'wheel', 'touchstart', 'keydown']) addEventListener(ev, stopIntro, { passive: true, capture: true });
+const introDir = new THREE.Vector3();
+function intro(dt) {
+  if (introT >= 1) return;
+  introT = Math.min(1, introT + dt / 3.2); const k = 1 - (1 - introT) ** 3;
+  introDir.copy(HOME_DIR).applyAxisAngle(THREE.Object3D.DEFAULT_UP, -0.5 * (1 - k)); camera.position.copy(TARGET).addScaledVector(introDir, homeDist() * (1 + 0.35 * (1 - k)));
+}
 
 function rng(seed) { return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
 let R = rng(20261014);
@@ -116,6 +126,50 @@ let SEASON = [3, 3, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3][new Date().getMonth()];
 const seasonMeshes = [];
 const S4 = (a, b, c, d) => [a, b, c, d].map(x => x instanceof THREE.Color ? x : C(x));
 const SNOW = C('#eef1f3');
+// ---------- 岩石的層理和裂縫：在著色時算，不加三角形 ----------
+const rockUni = { uSnow: { value: 0 } };
+function rockify(m, amt) {
+  m.onBeforeCompile = sh => {
+    sh.uniforms.uSnow = rockUni.uSnow;
+    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vRP; varying vec3 vRN;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvRP = (modelMatrix * vec4(position, 1.0)).xyz; vRN = mat3(modelMatrix) * normal;');
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', `#include <common>
+      varying vec3 vRP; varying vec3 vRN; uniform float uSnow;
+      float rh(vec3 p){ p = fract(p * vec3(.1031, .1030, .0973)); p += dot(p, p.yxz + 33.33); return fract((p.x + p.y) * p.z); }
+      float rn(vec3 p){ vec3 i = floor(p), f = fract(p); f = f * f * (3. - 2. * f);
+        return mix(mix(mix(rh(i), rh(i + vec3(1,0,0)), f.x), mix(rh(i + vec3(0,1,0)), rh(i + vec3(1,1,0)), f.x), f.y),
+                   mix(mix(rh(i + vec3(0,0,1)), rh(i + vec3(1,0,1)), f.x), mix(rh(i + vec3(0,1,1)), rh(i + vec3(1,1,1)), f.x), f.y), f.z); }
+      // x = 高低，y = 縫的深淺，z = 第幾層的色差，w = 層頂能積雪的地方
+      vec4 rockF(vec3 p){
+        // 先切成幾大塊，每塊的層理錯開、傾斜也不同
+        float u = (p.x * .8 - p.z * .6) * .62 + rn(p * .9 + 3.) * 1.5, b = floor(u), bf = u - b, bh = rh(vec3(b, 2., 5.));
+        float edge = min(bf, 1. - bf) / .62;
+        float w = rn(p * 1.3) * .42 + rn(p * 4.1) * .09, yy = p.y + w + bh * .7 + (p.x + p.z) * (bh - .5) * .22;
+        float y = yy / .34 + .42 * sin(yy * 7.3 + b * 2.) + .2 * sin(yy * 17. + b), k = floor(y), f = y - k;
+        float vis = smoothstep(.30, .62, rn(p * vec3(1.5, .8, 1.5) + 3.7));      // 有些縫會慢慢消失
+        float ledge = mix(.62, smoothstep(0., .22, f) * (1. - .4 * smoothstep(.5, .85, f)) * smoothstep(1., .86, f), .35 + .65 * vis), fe = min(f, 1. - f);
+        float c = abs(rn(vec3(p.x * 1.5 + k * 1.7, p.y * .55, p.z * 1.5 - k * 2.3) + rn(p * 4.) * .5) - .5);
+        float crack = (1. - smoothstep(.0, .03, c)) * smoothstep(.5, .7, rn(p * 1.2 + k * 5.)) * smoothstep(.0, .12, fe);
+        float fault = 1. - smoothstep(.025, .085, edge + (rn(p * 6.) - .5) * .05);
+        float g = rn(p * 11.) * .6 + rn(p * 25.) * .4;
+        return vec4((ledge * .62 + rn(p * 2.6) * .55 + g * .24 - crack * .4) * (1. - fault), max((1. - smoothstep(0., .12, min(f, (1. - f) * 1.6))) * vis * .8, max(crack * .7, fault * .8)), rh(vec3(k, b, 7.)) * .7 + g * .3, smoothstep(.66, .86, f) * vis); }`)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+      float rSteep = (1. - smoothstep(.50, .86, normalize(vRN).y)) * smoothstep(${WLs} - .25, ${WLs} + .12, vRP.y) * float(${amt});
+      vec4 rf = vec4(0.); float rFar = clamp(1.4 - length(fwidth(vRP)) * 22., 0., 1.);
+      if (rSteep > .01) { rf = rockF(vRP);
+        vec3 base = diffuseColor.rgb * mix(vec3(.80, .79, .82), vec3(1.14, 1.09, 1.02), rf.z);
+        base = mix(base, base * vec3(.42, .38, .39), rf.y * (.35 + .4 * rFar));
+        base = mix(base, base * vec3(.80, .92, .74), smoothstep(.55, .8, rn(vRP * 1.7 + 9.)) * .55 * (1. - uSnow));
+        float sN = normalize(vRN).y, cap = uSnow * max(rf.w * smoothstep(.45, .7, rn(vRP * 2.3 + 4.)) * .8, smoothstep(.55, .8, sN + rn(vRP * 5.) * .3));
+        diffuseColor.rgb = mix(diffuseColor.rgb, mix(base, vec3(.86, .89, .92), cap * .85), rSteep); }`)
+      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+      if (rSteep > .01) { vec3 dx = dFdx(-vViewPosition), dy = dFdy(-vViewPosition); float hx = dFdx(rf.x), hy = dFdy(rf.x);
+        vec3 r1 = cross(dy, normal), r2 = cross(normal, dx); float dt = dot(dx, r1);
+        vec3 gr = sign(dt) * (hx * r1 + hy * r2) * .085 * rSteep * rFar; normal = normalize(abs(dt) * normal - clamp(gr, -abs(dt) * 1.1, abs(dt) * 1.1)); }`);
+  };
+  m.customProgramCacheKey = () => 'rock' + amt; return m;
+}
+const WLs = '0.35';
 // ---------- 地形 ----------
 const HALF = 6.5, BOTTOM = -2.5, WL = 0.35;
 const RIPS = 10;
@@ -218,13 +272,13 @@ const SEG = 100;
       c.lerp(sand, sm(WL + 0.5, WL + 0.1, y));
       c.lerp(C('#b8b39a'), sm(WL - 0.3, WL - 1.4, y) * 0.6);
       c.lerp(C('#c4c8bb'), sm(3.0, 5.5, y) * 0.3);
-      if (se === 3) c.lerp(SNOW, sm(0.4, 0.72, ny) * sm(WL + 0.12, WL + 0.4, y) * 0.9);
+      if (se === 3) c.lerp(SNOW, sm(0.58, 0.8, ny) * sm(WL + 0.12, WL + 0.4, y) * 0.9);
       col[i * 3] = c.r * v; col[i * 3 + 1] = c.g * v; col[i * 3 + 2] = c.b * v;
     });
     g.setAttribute('cs' + se, new THREE.BufferAttribute(col, 3));
   }
   g.setAttribute('color', g.attributes['cs' + SEASON].clone());
-  const t = mesh(g, mat('#fff', { vertexColors: true, roughness: 0.95 }), scene);
+  const t = mesh(g, rockify(mat('#fff', { vertexColors: true, roughness: 0.95 }), '1.0'), scene);
   seasonMeshes.push(t);
 }
 // 側面的岩層，和水池切開的水
@@ -564,7 +618,8 @@ const umbrella = new THREE.Group();
 const me = new THREE.Group();
 const meHead = new THREE.Group();
 const fan = new THREE.Group();
-let fanRing;
+let fanRing, sceneReady = false;
+const meGlow = [];
 {
   const sx = Math.cos(hisAng) * P_R * Math.cos(Math.PI / 6) * 0.97, sz = Math.sin(hisAng) * P_R * Math.cos(Math.PI / 6) * 0.97;
   me.position.set(sx, BASE_H + 0.45, sz);
@@ -691,6 +746,31 @@ function setFan(open) {
   fanRing.geometry.dispose(); fanRing.geometry = new THREE.RingGeometry(0.05, 0.23, 24, 1, start, len);
 }
 setFan(0);
+// Blender 重捏的小生（models/scholar.glb）；載不到就留上面拼的那位。換季服色一樣改 meMats
+new GLTFLoader().load('models/scholar.glb', g => {
+  const N = {}; for (const c of [...g.scene.children]) N[c.name] = c;
+  if (!['upStand', 'upSeat', 'stand', 'seat', 'headAll', 'tail', 'cloakAll', 'umbAll'].every(k => N[k])) return;
+  const old = []; me.traverse(o => { if (o.isMesh && o !== fanRing && !ribbons.includes(o)) old.push(o); });
+  const faceMat = {};
+  for (const k in N) N[k].traverse(o => {
+    if (!o.isMesh) return;
+    o.castShadow = o.receiveShadow = true;
+    const n = o.material.name;
+    if (meMats[n]) { meMats[n].vertexColors = true; meMats[n].needsUpdate = true; o.material = meMats[n]; return; }
+    if (!faceMat[n]) {
+      const m = faceMat[n] = o.material; m.metalness = n === 'silver' ? 0.4 : 0; m.roughness = { hair: 0.45, silver: 0.35, jade: 0.3 }[n] ?? 0.85;
+      m.emissive.copy(m.color).multiply(C(n === 'skin' || n === 'face' ? '#f0b080' : '#d08a50')); m.emissiveMap = m.map; const k = n === 'skin' || n === 'face' ? [0.07, 0.34] : n === 'hair' ? [0, 0.12] : [0, 0.10]; meGlow.push([m, ...k]);
+      if (m.map) m.map.anisotropy = 8;
+    }
+    o.material = faceMat[n];
+  });
+  old.forEach(o => { o.removeFromParent(); o.geometry.dispose(); });
+  const torso = new THREE.Group(); torso.name = 'torso'; torso.add(N.upStand, N.upSeat, N.tail); me.add(torso, N.stand, N.seat, N.cloakAll);
+  meHead.add(N.headAll); umbrella.add(N.umbAll); umbrella.position.set(-0.11, 0.437, 0.243); umbrella.rotation.set(-0.1, 0, 0.12);
+  meSeat.splice(0, meSeat.length, N.upSeat, N.seat); meStand.splice(0, meStand.length, N.upStand, N.stand); meWinter.splice(0, meWinter.length, N.cloakAll, umbrella);
+  if (sceneReady) { placeMe(SEASON); setTime(tod); }
+  renderer.shadowMap.needsUpdate = true;
+});
 // 旁邊的茶
 {
   const tray = new THREE.Group(); pav.add(tray);
@@ -866,6 +946,55 @@ const lumpy = (geo, seed, amt, flat = 1) => { const g = mergeVertices(geo.toNonI
 GEO.leafs = [0, 1, 2].map(k => lumpy(new THREE.IcosahedronGeometry(1, 1), 300 + k, 0.13));
 // 松針雲片：上面鼓、底下平，邊緣有幾個缺口
 GEO.pads = [0, 1, 2].map(k => { const g = new THREE.SphereGeometry(1, 10, 4); return lumpy(g, 400 + k, 0.16, 0.35); });
+// ---------- 花葉貼片：剪好形狀的薄片，四季各一張圖 ----------
+function leafTex(draw, bgc, seed, S = 256) {
+  const mk = () => { const c = document.createElement('canvas'); c.width = c.height = S; return c; }, a = mk(), b = mk(), ca = a.getContext('2d'), cb = b.getContext('2d');
+  ca.fillStyle = bgc; ca.fillRect(0, 0, S, S); cb.fillStyle = '#000'; cb.fillRect(0, 0, S, S);
+  const r = rng(seed);
+  // 同一筆畫兩次：一張顏色、一張剪影
+  draw((path, col, x, y, rot, sc) => { for (const [c, f] of [[ca, col], [cb, '#fff']]) { c.save(); c.translate(x * S, y * S); c.rotate(rot); c.scale(sc * S, sc * S); c.beginPath(); path(c); c.fillStyle = f; c.fill(); c.restore(); } },
+       (x0, y0, x1, y1, w, col) => { for (const [c, f] of [[ca, col], [cb, '#fff']]) { c.strokeStyle = f; c.lineWidth = w * S; c.lineCap = 'round'; c.beginPath(); c.moveTo(x0 * S, y0 * S); c.lineTo(x1 * S, y1 * S); c.stroke(); } }, r);
+  const m = new THREE.CanvasTexture(a), al = new THREE.CanvasTexture(b); m.colorSpace = THREE.SRGBColorSpace; m.anisotropy = al.anisotropy = 4; return { map: m, alphaMap: al };
+}
+const petal5 = c => { for (let i = 0; i <= 80; i++) { const t = i / 80 * Math.PI * 2, q = Math.abs(Math.cos(t * 2.5)), k = 0.42 + 0.58 * q ** 0.55 - (q > 0.985 ? 0.1 : 0); i ? c.lineTo(Math.cos(t) * k, Math.sin(t) * k) : c.moveTo(k, 0); } };
+const dot = c => c.arc(0, 0, 1, 0, 7);
+const mapleLeaf = c => { const P = [[0, 1], [.13, .55], [.42, .66], [.36, .38], [.86, .3], [.56, .02], [.72, -.3], [.2, -.22], [.05, -.32], [.03, -.75], [-.03, -.75], [-.05, -.32], [-.2, -.22], [-.72, -.3], [-.56, .02], [-.86, .3], [-.36, .38], [-.42, .66], [-.13, .55]]; P.forEach(([x, y], i) => i ? c.lineTo(x, y) : c.moveTo(x, y)); };
+const oval = c => { c.moveTo(0, -1); c.quadraticCurveTo(0.62, -0.1, 0, 1); c.quadraticCurveTo(-0.62, -0.1, 0, -1); };
+const inDisc = (r, k = 0.4) => { const a = r() * 6.28, d = Math.sqrt(r()) * k; return [0.5 + Math.cos(a) * d, 0.5 + Math.sin(a) * d]; };
+const leafyTex = (shape, n, s0, s1, seed) => leafTex((put, line, r) => { for (let i = 0; i < n; i++) { const [x, y] = inDisc(r, 0.41 - s1 * 0.4), v = 175 + Math.floor(80 * i / n), a = r() * 6.28; put(shape, `rgb(${v},${v},${v})`, x, y, a, s0 + (s1 - s0) * r()); line(x, y, x - Math.sin(a) * s0 * 0.5, y + Math.cos(a) * s0 * 0.5, 0.004, `rgb(${v - 45},${v - 45},${v - 45})`); } }, '#c8c8c8', seed);
+const LEAFTEX = [
+  leafTex((put, line, r) => { line(0.5, 0.95, 0.5, 0.45, 0.014, '#6b4f45'); line(0.5, 0.6, 0.25, 0.35, 0.01, '#6b4f45'); line(0.5, 0.55, 0.76, 0.32, 0.01, '#6b4f45'); for (let i = 0; i < 21; i++) { const [x, y] = inDisc(r, 0.40), v = 185 + Math.floor(70 * i / 21), s = 0.066 + 0.03 * r(); put(petal5, `rgb(${v - 40},${v - 62},${v - 54})`, x + 0.004, y + 0.007, 0, s * 1.03); put(petal5, `rgb(${v},${v - 6},${v - 3})`, x, y, r() * 6, s); put(dot, 'rgb(214,120,140)', x, y, 0, s * 0.2); put(dot, 'rgb(250,225,160)', x, y, 0, s * 0.09); } }, '#e6dfe2', 11),
+  leafyTex(mapleLeaf, 17, 0.085, 0.125, 12),
+  leafyTex(mapleLeaf, 13, 0.09, 0.14, 13),
+  leafTex((put, line, r) => { // 冬：帶雪的梅枝
+    const tw = [[0.5, 0.97, 0.47, 0.55, 0.026], [0.47, 0.55, 0.56, 0.08, 0.016], [0.48, 0.68, 0.2, 0.4, 0.015], [0.49, 0.6, 0.82, 0.36, 0.015], [0.3, 0.5, 0.24, 0.2, 0.01], [0.7, 0.44, 0.78, 0.16, 0.01]];
+    tw.forEach(([a, b, c, d, w]) => line(a, b, c, d, w, '#5a4338')); tw.forEach(([a, b, c, d, w]) => line(a, b - w * 0.7, c, d - w * 0.7, w * 0.75, '#f4f7fa'));
+    for (let i = 0; i < 17; i++) { const [a, b, c, d] = tw[1 + i % 5], t = 0.15 + 0.85 * r(), x = a + (c - a) * t + (r() - 0.5) * 0.07, y = b + (d - b) * t + (r() - 0.5) * 0.07, s = 0.042 + 0.022 * r(); if (i % 4 === 3) { put(dot, '#a81f36', x, y, 0, s * 0.42); continue; } put(petal5, r() < 0.5 ? '#d8324c' : '#ee6f86', x, y, r() * 6, s); put(dot, '#f7d68a', x, y, 0, s * 0.24); if (r() < 0.45) put(dot, '#ffffff', x, y - s * 0.6, 0, s * 0.42); } }, '#c9808c', 14)
+];
+const needleTex = leafTex((put, line, r) => { for (let k = 0; k < 5; k++) { const cx = 0.5 + (k - 2) * 0.13, cy = 0.80 - Math.abs(k - 2) * -0.03; for (let i = 0; i < 30; i++) { const a = -Math.PI / 2 + (i / 29 - 0.5) * 2.3 + (k - 2) * 0.2 + (r() - 0.5) * 0.1, L = 0.30 + 0.16 * r(), v = 150 + Math.floor(r() * 105); line(cx, cy, cx + Math.cos(a) * L, cy + Math.sin(a) * L, 0.0095, `rgb(${v},${v},${v})`); } } }, '#bdbdbd', 21);
+const shrubTex = leafyTex(oval, 34, 0.05, 0.085, 22);
+const cardKeys = { mleaf: LEAFTEX[SEASON], needle: needleTex, sleaf: shrubTex }, cardMats = {};
+function cardMat(key) {
+  const m = cardMats[key] = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, side: THREE.DoubleSide, alphaTest: 0.42, ...cardKeys[key] });
+  // 薄片正反面用同一個朝外的法線，整叢樹冠看起來才是圓的、不會一片亮一片黑
+  m.onBeforeCompile = sh => { sh.fragmentShader = sh.fragmentShader.replace('#include <normal_fragment_begin>', 'vec3 normal = normalize(vNormal); vec3 nonPerturbedNormal = normal;'); };
+  return m;
+}
+const cardGeo = (() => { const g = new THREE.PlaneGeometry(1, 1).toNonIndexed(); return g; })();
+// p 位置、n 朝外的方向、w 大小、cols 四季顏色；up=true 時貼片立起來往 n 長
+function cardB(TM, key, p, n, w, cols, up = false) {
+  if (DRY) return;
+  const g = cardGeo.clone(), q = new THREE.Quaternion(), nn = n.clone().normalize();
+  if (up) { const X = new THREE.Vector3().crossVectors(nn, V3(RC() - 0.5, RC() - 0.5, RC() - 0.5)).normalize(), Z = new THREE.Vector3().crossVectors(X, nn); q.setFromRotationMatrix(new THREE.Matrix4().makeBasis(X, nn, Z)); g.translate(0, 0.32, 0); }
+  else q.setFromEuler(new THREE.Euler((RC() - 0.5) * 2.4, RC() * 6.28, (RC() - 0.5) * 1.2, 'YXZ'));
+  g.applyMatrix4(TM.clone().multiply(new THREE.Matrix4().compose(p, q, V3(w, w, w))));
+  const wn = nn.clone().transformDirection(TM), N = g.attributes.normal, ct = N.count;
+  for (let i = 0; i < ct; i++) N.setXYZ(i, wn.x, wn.y, wn.z);
+  cols.forEach((c, se) => { const a = new Float32Array(ct * 3), k = 0.72 + 0.36 * (wn.y * 0.5 + 0.5); for (let i = 0; i < ct; i++) { a[i * 3] = c.r * k; a[i * 3 + 1] = c.g * k; a[i * 3 + 2] = c.b * k; } g.setAttribute('cs' + se, new THREE.BufferAttribute(a, 3)); });
+  g.setAttribute('color', g.attributes['cs' + SEASON].clone());
+  if (!batches.has(key)) batches.set(key, []); batches.get(key).push(g);
+}
+const RC = rng(1223);
 // 各類的明暗：[底下, 往上多亮, 冬天積雪]
 const SHADE = { leaf: [0.62, 0.55, 0.9], rock: [0.74, 0.36, 0.85], bark: [0.8, 0.3, 0.6] };
 function addPart(key, geo, mtx, color) {
@@ -905,6 +1034,12 @@ function pinePad(TM, c, r, big) {
   }
   // 上面一層亮一點的，讓松針有厚度
   for (let k = 0; k < (big ? 2 : 1); k++) { const a = R() * 6.28, d = r * rr(0, 0.3), sz = r * rr(0.36, 0.48); blobB(TM, 'leaf', c.clone().add(V3(Math.cos(a) * d, r * 0.17, Math.sin(a) * d)), sz, sz * 0.36, sz, S4(vary(C('#7fa65c')), vary(pick(pineTops)), vary(pick(pineTops)), vary(pick(pineTops))), pick(GEO.pads), flatE()); }
+  const nc = big ? 34 : 19;
+  for (let k = 0; k < nc; k++) {
+    const a = k * 2.4 + RC() * 0.5, q = Math.sqrt((k + 0.5) / nc), d = q * r * (big ? 1.02 : 0.98), n = V3(Math.cos(a) * q * 1.25, 1.05 - q * 0.75, Math.sin(a) * q * 1.25);
+    const g0 = pick(pineGreens).clone().lerp(pick(pineTops), 0.35 + 0.65 * (1 - q)).multiplyScalar(1.28), sn = g0.clone().lerp(SNOW, RC() < 0.62 - q * 0.25 ? 0.82 : 0.12);
+    cardB(TM, 'needle', c.clone().add(V3(Math.cos(a) * d, r * 0.17 * (1 - q * q) - 0.03, Math.sin(a) * d)), n, r * (0.42 + 0.16 * RC()), [g0.clone().lerp(C('#9cc46a'), 0.25), g0, g0, sn], true);
+  }
 }
 function pineTree(x, z, s, o = {}) {
   const TM = treeMtx(x, z, s, o.yaw);
@@ -930,17 +1065,23 @@ function pineTree(x, z, s, o = {}) {
 const sakura = ['#f3c1cc', '#f7d4dc', '#eaa9b8', '#fbe3e8', '#f0b3c3'].map(C), summerLeaf = ['#5f8a45', '#6b9850', '#557d3e', '#7aa35a'].map(C);
 const maplePal = [['#a83a2a', '#b8432f', '#c4503a', '#d0603e'], ['#c96a32', '#d7783a', '#e08c3e', '#cf7a3a'], ['#c99436', '#d9a640', '#e3b84f', '#b8a24a']].map(p => p.map(C));
 function mapleTree(x, z, s, pal = pick(maplePal)) {
-  const TM = treeMtx(x, z, s), bark = pick(barks);
-  const top = V3(rr(-0.08, 0.08), 0.75, rr(-0.08, 0.08));
-  segB(TM, 'bark', V3(0, 0, 0), top, 0.085, 0.06, bark);
-  const cx = V3(0, 1.45, 0);
-  for (let b = 0; b < 4; b++) { const a = b * 1.57 + R() * 0.8, e = V3(Math.cos(a) * 0.42, rr(1.15, 1.42), Math.sin(a) * 0.42), m2 = top.clone().lerp(e, 0.5).add(V3(rr(-0.05, 0.05), 0.04, rr(-0.05, 0.05))); segB(TM, 'bark', top, m2, 0.05, 0.036, bark, 6); segB(TM, 'bark', m2, e, 0.036, 0.018, bark, 5); }
-  // 樹冠扁一點、不規則一點，分上下兩層
-  const lean = V3(rr(-0.2, 0.2), 0, rr(-0.2, 0.2));
-  for (let k = 0; k < 20; k++) {
-    const a = R() * 6.28, rad = rr(0.1, 0.78), sz = rr(0.16, 0.27), up = k < 13 ? rr(-0.05, 0.27) : rr(-0.33, -0.12);
-    blobB(TM, 'leaf', cx.clone().add(lean.clone().multiplyScalar(up + 0.3)).add(V3(Math.cos(a) * rad, up * (1 - rad * 0.4), Math.sin(a) * rad * 0.85)), sz, sz * 0.7, sz, [vary(pick(sakura), 0.04), vary(pick(summerLeaf), 0.05), vary(pick(pal), 0.06), (r => vary(r < 0.55 ? C('#8a5a48') : r < 0.85 ? C('#c0303a') : C('#e86a78'), 0.03))(R())], pick(GEO.leafs));
-  }
+  const TM = treeMtx(x, z, s), bark = pick(barks), cr = (a, b) => a + (b - a) * RC();
+  const top = V3(rr(-0.08, 0.08), 0.72, rr(-0.08, 0.08)), mid0 = V3(top.x * 0.5 + cr(-0.05, 0.05), 0.36, top.z * 0.5 + cr(-0.05, 0.05));
+  segB(TM, 'bark', V3(0, -0.05, 0), mid0, 0.1, 0.074, bark, 8); segB(TM, 'bark', mid0, top, 0.074, 0.06, bark, 8); blobB(TM, 'bark', mid0, 0.075, 0.075, 0.075, bark, GEO.b1); blobB(TM, 'bark', top, 0.062, 0.062, 0.062, bark, GEO.b1);
+  const cen = V3(0, 1.32, 0), tips = [];
+  // 主枝 → 小枝 → 細枝，花葉長在細枝上
+  const grow = (p, dir, len, r, lv) => {
+    const side = V3(cr(-1, 1), cr(-0.3, 0.5), cr(-1, 1)).multiplyScalar(0.16), m = p.clone().addScaledVector(dir, len * 0.5).addScaledVector(side, len), e = p.clone().addScaledVector(dir, len).add(V3(0, len * 0.1, 0));
+    segB(TM, 'bark', p, m, r, r * 0.78, bark, lv ? 4 : 6); segB(TM, 'bark', m, e, r * 0.78, r * 0.55, bark, lv ? 4 : 6);
+    if (lv) tips.push(m); tips.push(e); if (lv === 2) return;
+    const n = lv ? 2 : 3; for (let k = 0; k < n; k++) { const a = k / n * 6.28 + cr(0, 2), d2 = dir.clone().multiplyScalar(0.85).add(V3(Math.cos(a) * 0.75, cr(-0.12, 0.42), Math.sin(a) * 0.75)).normalize(); grow(k ? e : m, d2, len * cr(0.62, 0.8), r * 0.55, lv + 1); }
+  };
+  for (let b = 0; b < 4; b++) { const a = b * 1.57 + R() * 0.8; grow(top, V3(Math.cos(a) * 0.85, cr(0.62, 1.0), Math.sin(a) * 0.85).normalize(), cr(0.44, 0.56), 0.05, 0); }
+  const pals = [sakura, summerLeaf, pal];
+  tips.forEach((t, i) => { for (let k = 0; k < 3; k++) {
+    const p = t.clone().add(V3(cr(-0.13, 0.13), cr(-0.08, 0.12), cr(-0.13, 0.13))), n = p.clone().sub(cen).multiply(V3(1, 1.3, 1)).add(V3(0, 0.25, 0));
+    const [a, b, c] = pals.map((q, h) => q[Math.floor(RC() * q.length)].clone().offsetHSL(cr(-0.012, 0.012), 0, cr(-0.05, 0.05)).multiplyScalar(h ? 1.35 : 1.08));
+    cardB(TM, 'mleaf', p, n, cr(0.30, 0.42), [a, b, c, C('#ffffff').multiplyScalar(cr(0.9, 1.08))]); } });
 }
 const bambooG = ['#6c9a4c', '#78a656', '#5f8c45', '#82ad5d'].map(C), bambooLeaf = ['#7fae5a', '#8cba62', '#6e9f4f', '#9bc56c'].map(C);
 function bambooGrove(cx, cz, n, rad) {
@@ -962,7 +1103,10 @@ function bambooGrove(cx, cz, n, rad) {
 const shrubCols = ['#4f6f3f', '#5a7d45', '#6b8a4a', '#7d8f45', '#465f3a'].map(C);
 function shrub(x, z, s) {
   const TM = treeMtx(x, z, s, R() * 6.28, 0.05), base = pick(shrubCols);
-  for (let k = 0; k < 4; k++) { const a = R() * 6.28, d = rr(0, 0.2), sz = rr(0.16, 0.26); blobB(TM, 'leaf', V3(Math.cos(a) * d, sz * 0.55, Math.sin(a) * d), sz, sz * 0.7, sz, (b => [b.clone().offsetHSL(0, 0.05, 0.06), b, b.clone().lerp(C('#a07a3a'), 0.55), b.clone().lerp(C('#6a6050'), 0.4)])(vary(base, 0.06)), pick(GEO.leafs)); }
+  for (let k = 0; k < 4; k++) { const a = R() * 6.28, d = rr(0, 0.2), sz = rr(0.16, 0.26), o = V3(Math.cos(a) * d, sz * 0.55, Math.sin(a) * d), b = vary(base, 0.06);
+    const cs = [b.clone().offsetHSL(0, 0.05, 0.06), b, b.clone().lerp(C('#a07a3a'), 0.55), b.clone().lerp(C('#6a6050'), 0.4)];
+    blobB(TM, 'leaf', o, sz * 0.82, sz * 0.56, sz * 0.82, cs, pick(GEO.leafs));
+    for (let q = 0; q < 9; q++) { const t = q * 2.4 + k, y = 0.05 + 0.95 * (q / 8), h = Math.sqrt(1 - y * y * 0.96), n = V3(Math.cos(t) * h, y, Math.sin(t) * h); cardB(TM, 'sleaf', o.clone().add(n.clone().multiply(V3(sz * 0.85, sz * 0.62, sz * 0.85))), n, sz * 1.15, cs.map((c, se) => c.clone().multiplyScalar(1.3).lerp(SNOW, se === 3 && y > 0.45 ? 0.8 : 0))); } }
 }
 // 舊版的樹只拿來吃一樣多的亂數，讓整座島的配置跟原本一模一樣；細節用另一條亂數
 let DRY = false;
@@ -1138,8 +1282,25 @@ roofBits.forEach(([M, a, b, c]) => segB(M, 'paint', a, b, 0.034, 0.034, c, 10));
     for (let k = 0; k < 8; k++) segB(PM, 'paint', p(0.14 + k * 0.095), p(0.14 + (k + 1) * 0.095), 0.02, 0.02, wood, 4);
   }
 }
+// 崖壁上一層層突出來的石片，讓輪廓不是平的（用自己的亂數，不動到別的配置）
+{
+  const r = rng(4412), q = (a, b) => a + (b - a) * r(), keep = R; R = r;
+  const slab = [0, 1, 2, 3].map(() => { const g = new THREE.BoxGeometry(2, 2, 2, 2, 1, 2).toNonIndexed(), p = g.attributes.position, off = new Map();
+    for (let i = 0; i < p.count; i++) { const x = p.getX(i), y = p.getY(i), z = p.getZ(i), k = [x, y, z].join(); if (!off.has(k)) off.set(k, [q(-0.28, 0.28), q(-0.2, 0.2), q(-0.28, 0.28)]); const o = off.get(k), c = Math.abs(x) + Math.abs(z) > 1.5 ? 0.76 : 1; p.setXYZ(i, x * c + o[0], y + o[1], z * c + o[2]); }
+    g.computeVertexNormals(); return g; });
+  let made = 0;
+  for (let t = 0; t < 9000 && made < 92; t++) {
+    const x = q(-6, 6), z = q(-6, 6), h = heightAt(x, z);
+    if (h < WL + 0.1 || h > 5 || Math.abs(h - PL.h) < 0.3 || slopeAt(x, z) < 1.25 || stairProj(x, z).d < 0.95 || nearestStream(x, z).d < 0.7 || segProj(x, z, sPts[I_LIP], FALL).d < 0.7) continue;
+    const e = 0.12, gx = heightAt(x + e, z) - heightAt(x - e, z), gz = heightAt(x, z + e) - heightAt(x, z - e), yaw = Math.atan2(-gx, -gz), s = q(0.16, 0.36);
+    const M = new THREE.Matrix4().compose(V3(x, h - 0.03, z), new THREE.Quaternion().setFromEuler(new THREE.Euler(q(-0.08, 0.12), yaw + q(-0.25, 0.25), q(-0.1, 0.1), 'YXZ')), V3(s * q(1, 1.7), s * q(0.26, 0.42), s * q(0.6, 0.9)));
+    addPart('rock', slab[made % 4], M, vary(C('#9d866c'), 0.04)); made++;
+  }
+  R = keep;
+}
 for (const [key, list] of batches) {
-  const m = new THREE.Mesh(mergeGeometries(list), new THREE.MeshStandardMaterial({ vertexColors: true, roughness: key === 'paint' ? 0.6 : 0.92 }));
+  const m = new THREE.Mesh(mergeGeometries(list), cardKeys[key] ? cardMat(key) : new THREE.MeshStandardMaterial({ vertexColors: true, roughness: key === 'paint' ? 0.6 : 0.92 }));
+  if (key === 'rock') rockify(m.material, '0.75');
   m.castShadow = true; m.receiveShadow = true; scene.add(m); seasonMeshes.push(m);
 }
 let grassSeason;
@@ -1464,6 +1625,14 @@ const moon = new THREE.DirectionalLight('#9fb4ff', 0); moon.position.set(-18, 28
 // ---------- 霧、落葉、螢火、星 ----------
 const mistTex = (() => { const c = document.createElement('canvas'); c.width = c.height = 128; const x = c.getContext('2d'); const g = x.createRadialGradient(64, 64, 4, 64, 64, 64); g.addColorStop(0, 'rgba(255,255,255,.9)'); g.addColorStop(1, 'rgba(255,255,255,0)'); x.fillStyle = g; x.fillRect(0, 0, 128, 128); return new THREE.CanvasTexture(c); })();
 const mists = [];
+// 擋在鏡頭和小生中間的霧自動變淡，臉才看得到
+const mcA = new THREE.Vector3(), mcB = new THREE.Vector3();
+function mistClear(m) {
+  me.getWorldPosition(mcA).sub(camera.position); const L = mcA.length(); mcA.divideScalar(L);
+  mcB.copy(m.position).sub(camera.position); const t = mcB.dot(mcA); if (t < 0 || t > L + 1) return 1;
+  const d = Math.sqrt(Math.max(0, mcB.lengthSq() - t * t)) / (Math.max(m.scale.x, m.scale.y) * 0.5);
+  return 0.12 + 0.88 * THREE.MathUtils.smoothstep(d, 0.35, 1.05);
+}
 for (let i = 0; i < 22; i++) {
   const m = new THREE.Sprite(new THREE.SpriteMaterial({ map: mistTex, transparent: true, depthWrite: false, opacity: 0.4 }));
   const tier = i < 5 ? 2 : i < 13 ? 1 : 0, a = R() * Math.PI * 2;
@@ -1575,8 +1744,8 @@ function driftLamps(T, dt) {
 }
 // ---------- 時辰 ----------
 const skyKeys = [[0, '#141a29'], [4.6, '#1c2336'], [5.7, '#cfb6ab'], [6.8, '#ebdfd0'], [12, '#ece6da'], [16.3, '#ebe0cf'], [17.6, '#e3b996'], [18.5, '#5d4a5a'], [19.4, '#1c2235'], [24, '#141a29']].map(([h, c]) => [h, C(c)]);
-const SEASON_SUN = S4('#ffe3ea', '#fffbe6', '#ffcf8f', '#d9e4ff'), SEASON_SUNK = [0.9, 1.18, 1.0, 0.72], SEASON_FOG = [0.25, -0.1, 0.05, 0.3], SEASON_EXP = [1.05, 1.1, 1.03, 0.98];
-const SEASON_TINT = S4('#f3e2e5', '#e3ede2', '#efe1cc', '#e3e9ef');
+const SEASON_SUN = S4('#ffe3ea', '#fffbe6', '#ffcf8f', '#fff0dc'), SEASON_SUNK = [0.9, 1.18, 1.0, 1.12], SEASON_FOG = [0.25, -0.1, 0.05, 0.08], SEASON_EXP = [1.05, 1.1, 1.03, 1.06], SEASON_TINTK = [0.22, 0.22, 0.22, 0.75];
+const SEASON_TINT = S4('#f3e2e5', '#e3ede2', '#efe1cc', '#ccd9e3');
 const ZHI = '子丑寅卯辰巳午未申酉戌亥';
 let tod = new Date().getHours() + new Date().getMinutes() / 60, fogV = 0.5, nightV = 0;
 const bg = new THREE.Color();
@@ -1585,7 +1754,7 @@ function setTime(t) {
   let i = 0; while (skyKeys[i + 1][0] < tod) i++;
   const [h0, c0] = skyKeys[i], [h1, c1] = skyKeys[i + 1];
   bg.copy(c0).lerp(c1, (tod - h0) / (h1 - h0));
-  bg.lerp(SEASON_TINT[SEASON], 0.22 * sm(-0.06, 0.28, Math.sin((tod - 6) / 12 * Math.PI)));
+  bg.lerp(SEASON_TINT[SEASON], SEASON_TINTK[SEASON] * sm(-0.06, 0.28, Math.sin((tod - 6) / 12 * Math.PI)));
   scene.background.copy(bg); scene.fog.color.copy(bg);
   const a = (tod - 6) / 12 * Math.PI, elev = Math.sin(a);
   const day = sm(-0.06, 0.28, elev); nightV = 1 - day;
@@ -1594,7 +1763,9 @@ function setTime(t) {
   sun.color.multiply(SEASON_SUN[SEASON]); sun.intensity = day * 2.7 * SEASON_SUNK[SEASON];
   moon.intensity = nightV * 0.55;
   hemi.intensity = 0.28 + 0.6 * day;
-  hemi.color.set('#56628a').lerp(C('#f4efe4').lerp(SEASON_SUN[SEASON], 0.5), day);
+  hemi.color.set('#56628a').lerp(SEASON === 3 ? C('#cfe0f5') : C('#f4efe4').lerp(SEASON_SUN[SEASON], 0.5), day);
+  // 晚上小生身上帶一點燈籠的暖光，臉才看得到
+  meGlow.forEach(([m, k0, k1]) => m.emissiveIntensity = k0 + (k1 - k0) * nightV);
   streamUni.uDay.value = 0.35 + 0.65 * day;
   waterUni.uDay.value = streamUni.uDay.value; waterUni.uSun.value.copy(sun.position).normalize(); waterUni.uSunCol.value.copy(sun.color).multiplyScalar(day); waterUni.uSky.value.copy(bg);
   lanterns.forEach(m => m.emissiveIntensity = 0.25 + nightV * 2.4);
@@ -1674,7 +1845,7 @@ $('flow').oninput = setFlow;
 const setLeafCount = () => leafMesh.count = Math.round(+$('leaf').value * LEAVES * fallAmt[SEASON]);
 $('leaf').oninput = setLeafCount;
 $('spin').onchange = e => controls.autoRotate = e.target.checked;
-$('reset').onclick = resetView;
+$('reset').onclick = () => { stopIntro(); resetView(); };
 let SPEED = 360;
 const SPD_NOTE = { 1: '跟現實一樣', 60: '1 秒走 1 分鐘', 360: '1 秒走 6 分鐘', 1440: '1 分鐘走完一天' };
 function setSpeed(x) {
@@ -1686,7 +1857,8 @@ setSpeed(SPEED);
 function applySeason(se) {
   SEASON = se;
   seasonMeshes.forEach(m => { const src = m.geometry.attributes['cs' + se]; if (src) { m.geometry.attributes.color.array.set(src.array); m.geometry.attributes.color.needsUpdate = true; } });
-  grassSeason.apply(se);
+  grassSeason.apply(se); rockUni.uSnow.value = se === 3 ? 1 : 0;
+  Object.assign(cardMats.mleaf, LEAFTEX[se]);
   leaves.forEach((l, i) => leafMesh.setColorAt(i, fallCols[se][i % fallCols[se].length])); leafMesh.instanceColor.needsUpdate = true;
   leafMesh.geometry = se === 3 ? snowGeo : leafGeo; setLeafCount();
   pads.forEach(p => { p.visible = se !== 3; p.material.color.set(se === 2 ? '#6f7a3c' : '#4f7d3c'); });
@@ -1706,7 +1878,7 @@ const tmpV = new THREE.Vector3(), camLocal = new THREE.Vector3();
 let lastTodT = performance.now(), fanAmt = 0, frame = 0, perfT = 0, perfN = 0;
 renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.05), T = clock.elapsedTime, now = performance.now();
-  controls.update();
+  intro(dt); controls.update();
   if (++frame % 6 === 0) renderer.shadowMap.needsUpdate = true;
   waterUni.uRipOn.value = clock.elapsedTime - ripLast.t < 4.5 ? 1 : 0;
   if (frame > 60 && PR > 0.9) { perfT += dt; perfN++; if (perfN === 90) { if (perfT / perfN > 0.024) { PR = Math.max(0.9, PR - 0.2); renderer.setPixelRatio(PR); } perfT = 0; perfN = 0; } }
@@ -1723,7 +1895,7 @@ renderer.setAnimationLoop(() => {
   if (nightV > 0.3) nightGlows.forEach((g, i) => g.material.opacity = sm(0.3, 1, nightV) * (0.72 + 0.13 * Math.sin(T * 3 + i * 1.7)));
   boat.position.y = boat.userData.y + Math.sin(T * 1.1) * 0.012; boat.rotation.z = Math.sin(T * 0.9) * 0.025;
   // 霧
-  mists.forEach(m => { m.position.x = m.userData.x + Math.sin(T * 0.07 + m.userData.ph) * 1.2; m.material.opacity = Math.min(1, fogV + SEASON_FOG[SEASON]) * m.userData.base * (0.75 + 0.25 * Math.sin(T * 0.3 + m.userData.ph)); m.material.color.copy(bg).lerp(C('#ffffff'), 0.6 - nightV * 0.45); });
+  mists.forEach(m => { m.position.x = m.userData.x + Math.sin(T * 0.07 + m.userData.ph) * 1.2; m.material.opacity = Math.min(1, fogV + SEASON_FOG[SEASON]) * m.userData.base * (0.75 + 0.25 * Math.sin(T * 0.3 + m.userData.ph)); m.material.color.copy(bg).lerp(C('#ffffff'), 0.6 - nightV * 0.45); m.material.opacity *= mistClear(m); });
   // 落葉
   for (let i = 0; i < leafMesh.count; i++) {
     const l = leaves[i];
@@ -1776,6 +1948,7 @@ renderer.setAnimationLoop(() => {
   }
   renderer.render(scene, camera);
 });
+sceneReady = true;
 window.__v = { camera, controls, setTime, me, cat, renderer, scene, pav, boat, crane: cranes[0], duck: ducks[0], koi: kois[0], applySeason };
 window.__T = THREE;
 window.__ready = true;
